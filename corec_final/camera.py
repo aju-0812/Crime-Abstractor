@@ -1,179 +1,163 @@
 """
 Corec — Crime Detection System
-camera.py: COFE RTSP Camera + Haar Face Detection + h5 Weapon Model
+camera.py: RTSP / Webcam Surveillance Engine + YOLOv8 Threat & Suspect Tracker
 
-Weapon detection strategy:
-  1. Background subtraction (MOG2) detects motion/new objects in frame
-  2. Only run weapon_detection_model.h5 when significant motion detected
-  3. Empty static room = no motion = always CLEAR (solves false positive)
-  4. Weapon shown in frame = motion + high model confidence = ALERT
-
-Model: ~/corec_final/models/weapon_detection_model.h5 (134MB)
-Trained on: Sohas_weapon-Detection dataset (knife, gun images)
-Input: 224x224 RGB, normalized /255, sigmoid output (0=clear, 1=weapon)
+Uses:
+  - yolov8n.pt (or yolov8n_ncnn_model on ARM) for Person Tracking
+  - threat_weights.pt (or threat_weights_ncnn_model on ARM) for Gun / Knife / Grenade detection
+  - Spatial association to identify armed suspects vs normal persons
+  - Feeds MJPEG stream + threat status to Flask (app.py) and fires GPIO buzzer callback
 """
 
-import cv2
+import datetime
 import os
 import threading
 import time
-import datetime
+import cv2
 import numpy as np
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+
+from threat_suspect_tracker import ThreatDetector, is_arm_device
 
 # ── RTSP stream URLs ──────────────────────────────────────────────────────────
-RTSP_SUB  = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=1&onvif=0.sdp?real_stream"
+RTSP_SUB = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=1&onvif=0.sdp?real_stream"
 RTSP_MAIN = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=0&onvif=0.sdp?real_stream"
 
-# ── Weapon model path ─────────────────────────────────────────────────────────
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "models", "weapon_detection_model.h5")
-
 # ── Detection settings ────────────────────────────────────────────────────────
-WEAPON_THRESHOLD   = 0.88   # sigmoid confidence to count as weapon
-MOTION_THRESHOLD   = 2500   # min pixel area of motion to trigger model
-CONFIRM_NEEDED     = 4      # consecutive weapon frames needed before alert
-WEAPON_COOLDOWN    = 10     # seconds between buzzer alerts
-INFER_EVERY_N      = 4      # run model every N frames when motion detected
+CONFIRM_NEEDED = 2      # consecutive weapon inference cycles needed before buzzer alert
+WEAPON_COOLDOWN = 10    # seconds between buzzer alerts
+INFER_EVERY_N = int(os.environ.get("COREC_INFER_EVERY_N", "3" if is_arm_device() else "1"))
 
-# ── Shared global state ───────────────────────────────────────────────────────
-global_frame         = None
-frame_lock           = threading.Lock()
+# ── Shared global state (read by app.py) ──────────────────────────────────────
+global_frame = None
+frame_lock = threading.Lock()
 latest_threat_status = {
-    "level":      "CLEAR",
-    "message":    "System Monitoring — Normal",
-    "label":      "",
+    "level": "CLEAR",
+    "message": "System Monitoring — Normal",
+    "label": "Clear",
     "confidence": 0.0,
-    "timestamp":  "",
+    "timestamp": "",
 }
 
 # ── Weapon alert callback (set by app.py) ─────────────────────────────────────
 weapon_alert_callback = None
 
-# ── Weapon model ──────────────────────────────────────────────────────────────
-weapon_model    = None
-_confirm_count  = 0
-_last_alert_t   = 0.0
+# ── Internal state ────────────────────────────────────────────────────────────
+_detector = None
+_detector_error = None
+_confirm_count = 0
+_last_alert_t = 0.0
 
-def _load_weapon_model():
-    global weapon_model
-    if not os.path.exists(MODEL_PATH):
-        print(f"[AI] Model NOT found: {MODEL_PATH}")
-        return
+
+def _load_models():
+    global _detector, _detector_error
     try:
-        import tensorflow as tf
-        weapon_model = tf.keras.models.load_model(MODEL_PATH)
-        shape = weapon_model.input_shape
-        print(f"[AI] weapon_detection_model.h5 loaded ✅  input={shape}")
+        _detector = ThreatDetector()
+        _detector_error = None
     except Exception as e:
+        _detector = None
+        _detector_error = str(e)
         print(f"[AI] Model load failed: {e}")
 
-def _predict(frame):
-    """
-    Run model on frame. Returns (label, confidence).
-    Preprocessing matches training code in 1.FinalModel-MITHUN.ipynb:
-      - BGR → RGB
-      - resize 224x224
-      - /255.0 normalize
-      - sigmoid output: >0.5 = weapon
-    """
-    if weapon_model is None:
-        return "No Model", 0.0
-    try:
-        img = cv2.resize(frame, (224, 224))
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        img = img.astype("float32") / 255.0
-        img = np.expand_dims(img, axis=0)
-        conf = float(weapon_model.predict(img, verbose=0)[0][0])
-        label = "Weapon" if conf >= WEAPON_THRESHOLD else "Clear"
-        return label, conf
-    except Exception as e:
-        return "Err", 0.0
 
-# ── Face cascade ──────────────────────────────────────────────────────────────
-def _load_cascade():
-    try:
-        clf = cv2.CascadeClassifier(
-            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        if not clf.empty():
-            return clf
-    except Exception:
-        pass
-    local = os.path.join(os.path.dirname(__file__), "haarcascade_frontalface_default.xml")
-    return cv2.CascadeClassifier(local) if os.path.exists(local) else None
-
-# ── Placeholder frame ─────────────────────────────────────────────────────────
-def create_placeholder_frame(msg="Connecting to COFE Camera…"):
+def create_placeholder_frame(msg="Connecting to Camera..."):
     f = np.zeros((360, 640, 3), dtype=np.uint8)
     cv2.putText(f, "COREC SURVEILLANCE ENGINE", (130, 160),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.75, (59, 130, 246), 2)
-    cv2.putText(f, msg, (60, 210),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    cv2.putText(f, msg[:48], (60, 210),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
     cv2.putText(f, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 (200, 255), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (120, 130, 150), 1)
     return f
 
-# ── Camera connection ─────────────────────────────────────────────────────────
-def _connect_camera():
-    for url, label in [(RTSP_SUB, "Sub-Stream"), (RTSP_MAIN, "Main Stream")]:
-        print(f"[CAM] Trying {label}…")
-        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                print(f"[CAM] Connected — {label} ✅")
-                return cap, label
-            cap.release()
-    print("[CAM] RTSP failed. Trying webcam…")
-    cap = cv2.VideoCapture(0)
+
+def _open_source(src, label):
+    print(f"[CAM] Trying {label} ({src})...")
+    if isinstance(src, str) and src.startswith("rtsp://"):
+        cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+    else:
+        cap = cv2.VideoCapture(src)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if cap.isOpened():
-        return cap, "Webcam"
+        ret, frame = cap.read()
+        if ret and frame is not None:
+            print(f"[CAM] Connected — {label}")
+            return cap, label
+        cap.release()
+    return None, None
+
+
+def _connect_camera():
+    env_source = os.environ.get("COREC_VIDEO_SOURCE", "").strip()
+    if env_source:
+        src = int(env_source) if env_source.isdigit() else env_source
+        cap, label = _open_source(src, f"Custom ({env_source})")
+        if cap is not None:
+            return cap, label
+
+    for url, label in [(RTSP_SUB, "RTSP Sub-Stream"), (RTSP_MAIN, "RTSP Main Stream")]:
+        cap, ok_label = _open_source(url, label)
+        if cap is not None:
+            return cap, ok_label
+
+    print("[CAM] RTSP failed. Trying USB webcam (0)...")
+    cap, ok_label = _open_source(0, "USB Webcam")
+    if cap is not None:
+        return cap, ok_label
+
     return None, "No Source"
 
-# ── Main surveillance loop ────────────────────────────────────────────────────
+
 def _surveillance_loop():
     global global_frame, latest_threat_status, _confirm_count, _last_alert_t
 
     with frame_lock:
-        global_frame = create_placeholder_frame("Starting up…")
+        global_frame = create_placeholder_frame("Starting YOLOv8 engine...")
 
-    cascade = _load_cascade()
-    cap, source = _connect_camera()
-
-    if cap is None:
+    if _detector is None:
+        _load_models()
+    if _detector is None:
         with frame_lock:
-            global_frame = create_placeholder_frame("Camera Offline")
+            global_frame = create_placeholder_frame(f"Model Error: {_detector_error or 'Load failed'}")
         return
 
-    # ── Background subtractor (MOG2) for motion gating ──────────────────────
-    bg_sub = cv2.createBackgroundSubtractorMOG2(
-        history=120, varThreshold=50, detectShadows=False)
+    cap, source = _connect_camera()
+    if cap is None:
+        with frame_lock:
+            global_frame = create_placeholder_frame("Camera Offline — Check RTSP / USB")
+        return
 
-    failures  = 0
+    is_rtsp = "RTSP" in source
+    failures = 0
     frame_idx = 0
-    weapon_label = "Clear"
-    weapon_conf  = 0.0
-    motion_area  = 0
+    cached_persons = []
+    cached_weapons = []
+    cached_suspects = 0
+    fps_avg = 0.0
+    prev_t = time.time()
 
-    print(f"[CORE] Running on [{source}] | Motion gate: {MOTION_THRESHOLD}px | Threshold: {WEAPON_THRESHOLD}")
+    print(f"[CORE] Running on [{source}] | imgsz={_detector.imgsz} | infer_every={INFER_EVERY_N} frames")
 
     while True:
-        for _ in range(2):
-            cap.grab()
-
-        ret, raw = cap.retrieve()
+        if is_rtsp:
+            for _ in range(2):
+                cap.grab()
+            ret, raw = cap.retrieve()
+        else:
+            ret, raw = cap.read()
 
         if not ret or raw is None:
             failures += 1
             if failures > 25:
-                print("[CAM] Stream lost. Reconnecting…")
+                print("[CAM] Stream lost. Reconnecting...")
                 cap.release()
                 time.sleep(1.5)
                 cap, source = _connect_camera()
+                is_rtsp = "RTSP" in source
                 if cap is None:
                     with frame_lock:
-                        global_frame = create_placeholder_frame("Reconnecting…")
+                        global_frame = create_placeholder_frame("Reconnecting to Camera...")
                     time.sleep(2)
                     continue
                 failures = 0
@@ -185,94 +169,73 @@ def _surveillance_loop():
         frame = cv2.resize(raw, (640, 360))
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # ── Motion detection via background subtraction ───────────────────────
-        fg_mask    = bg_sub.apply(frame)
-        # Remove noise with morphological ops
-        kernel     = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        fg_mask    = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
-        motion_area = int(np.sum(fg_mask > 0))
-        motion_detected = motion_area > MOTION_THRESHOLD
+        now_t = time.time()
+        inst_fps = 1.0 / max(now_t - prev_t, 0.001)
+        prev_t = now_t
+        fps_avg = inst_fps if fps_avg == 0.0 else (0.85 * fps_avg + 0.15 * inst_fps)
 
-        # ── Face / person detection ───────────────────────────────────────────
-        faces = []
-        if cascade is not None:
-            try:
-                gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = cascade.detectMultiScale(
-                    gray, scaleFactor=1.2, minNeighbors=4, minSize=(30, 30))
-            except Exception:
-                faces = []
-        for (x, y, w, h) in faces:
-            cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-            cv2.putText(frame, "PERSON", (x, y-6),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        if frame_idx == 1 or frame_idx % INFER_EVERY_N == 0:
+            cached_persons, cached_weapons, cached_suspects = _detector.detect(frame)
 
-        # ── Weapon model: ONLY runs when motion detected ──────────────────────
-        if motion_detected and frame_idx % INFER_EVERY_N == 0:
-            weapon_label, weapon_conf = _predict(frame)
-            print(f"[AI] Motion={motion_area}px | {weapon_label} {weapon_conf:.2%}")
-
-            if weapon_label == "Weapon":
+            if cached_weapons:
                 _confirm_count += 1
+                top_w = max(cached_weapons, key=lambda w: w["conf"])
+                print(f"[AI] WEAPON={top_w['label']} ({top_w['conf']:.0%}) | Suspects={cached_suspects}")
             else:
                 _confirm_count = 0
-        elif not motion_detected:
-            # Static/empty room → force CLEAR, reset counter
-            _confirm_count = 0
-            weapon_label   = "Clear"
-            weapon_conf    = 0.0
 
-        # ── Threat level decision ─────────────────────────────────────────────
-        is_weapon_confirmed = (_confirm_count >= CONFIRM_NEEDED)
-        now = time.time()
-
-        if is_weapon_confirmed:
+        is_weapon_confirmed = _confirm_count >= CONFIRM_NEEDED
+        if is_weapon_confirmed and cached_weapons:
+            top_w = max(cached_weapons, key=lambda w: w["conf"])
             level = "ALERT"
-            msg   = f"WEAPON DETECTED — {weapon_conf:.0%} confidence"
-            cv2.putText(frame, "!! WEAPON DETECTED !!", (120, 345),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-            if weapon_alert_callback and (now - _last_alert_t) > WEAPON_COOLDOWN:
-                _last_alert_t = now
-                threading.Thread(target=weapon_alert_callback, daemon=True).start()
+            w_label = top_w["label"]
+            w_conf = top_w["conf"]
+            if cached_suspects > 0:
+                msg = f"{w_label} detected — {cached_suspects} armed suspect(s)"
+            else:
+                msg = f"{w_label} detected ({w_conf:.0%})"
 
-        elif motion_detected and len(faces) > 0:
+            if weapon_alert_callback and (now_t - _last_alert_t) > WEAPON_COOLDOWN:
+                _last_alert_t = now_t
+                threading.Thread(target=weapon_alert_callback, daemon=True).start()
+        elif cached_persons:
             level = "WARNING"
-            msg   = f"Person Detected ({len(faces)})"
-            cv2.putText(frame, f"PERSON IN CORRIDOR ({len(faces)})", (10, 345),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 165, 255), 2)
+            w_label = "Person"
+            w_conf = max(p["conf"] for p in cached_persons)
+            msg = f"Person Detected ({len(cached_persons)})"
         else:
             level = "CLEAR"
-            msg   = "Corridor Clear — No Threat"
-            cv2.putText(frame, "Status: CLEAR", (10, 345),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 0), 2)
+            w_label = "Clear"
+            w_conf = 0.0
+            msg = "Corridor Clear — No Threat"
 
-        # ── HUD overlays ──────────────────────────────────────────────────────
-        cv2.putText(frame, f"COFE CAM | {ts}", (10, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-        motion_txt = f"Motion: {motion_area}px" if motion_detected else "Motion: STILL"
-        cv2.putText(frame, motion_txt, (10, 38),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (180, 180, 180), 1)
-        ai_txt = f"AI: {weapon_label} {weapon_conf:.0%}" if motion_detected else "AI: IDLE (still)"
-        cv2.putText(frame, ai_txt, (10, 54),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (180, 180, 180), 1)
+        _detector.annotate(
+            frame,
+            cached_persons,
+            cached_weapons,
+            cached_suspects,
+            fps=fps_avg,
+            timestamp=f"COREC | {ts}",
+            armed_confirmed=is_weapon_confirmed,
+        )
 
         with frame_lock:
             global_frame = frame.copy()
             latest_threat_status.update({
-                "level":      level,
-                "message":    msg,
-                "label":      weapon_label,
-                "confidence": round(weapon_conf, 3),
-                "timestamp":  ts,
+                "level": level,
+                "message": msg,
+                "label": w_label,
+                "confidence": round(float(w_conf), 3),
+                "timestamp": ts,
             })
 
-        time.sleep(0.025)
+        time.sleep(0.01)
 
     cap.release()
 
-# ── Public start function ─────────────────────────────────────────────────────
+
 def start_surveillance():
-    _load_weapon_model()
+    _load_models()
     t = threading.Thread(target=_surveillance_loop, daemon=True)
     t.start()
     return t
