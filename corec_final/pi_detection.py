@@ -16,10 +16,9 @@ import cv2
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
-from threat_suspect_tracker import ThreatDetector, is_arm_device
+from threat_suspect_tracker import ThreatDetector, discover_rtsp_urls, is_arm_device
 
-RTSP_SUB = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=1&onvif=0.sdp?real_stream"
-RTSP_MAIN = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=0&onvif=0.sdp?real_stream"
+RTSP_SUB, RTSP_MAIN = discover_rtsp_urls()[0][0], discover_rtsp_urls()[1][0]
 
 CONFIRM_NEEDED = 2
 WEAPON_COOLDOWN = 10
@@ -52,7 +51,8 @@ def connect_camera(preferred=None):
     candidates = []
     if preferred is not None:
         candidates.append((preferred, f"Source ({preferred})"))
-    candidates.extend([(RTSP_SUB, "RTSP Sub-Stream"), (RTSP_MAIN, "RTSP Main Stream"), (0, "USB Webcam")])
+    candidates.extend(discover_rtsp_urls())
+    candidates.append((0, "USB Webcam"))
 
     for src, name in candidates:
         print(f"[CAM] Trying {name}...")

@@ -18,11 +18,10 @@ import numpy as np
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
-from threat_suspect_tracker import ThreatDetector, is_arm_device
+from threat_suspect_tracker import ThreatDetector, discover_rtsp_urls, is_arm_device
 
-# ── RTSP stream URLs ──────────────────────────────────────────────────────────
-RTSP_SUB = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=1&onvif=0.sdp?real_stream"
-RTSP_MAIN = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=0&onvif=0.sdp?real_stream"
+# ── RTSP stream URLs (default fixed IP .87; also auto-discovered from dnsmasq.leases) ─
+RTSP_SUB, RTSP_MAIN = discover_rtsp_urls()[0][0], discover_rtsp_urls()[1][0]
 
 # ── Detection settings ────────────────────────────────────────────────────────
 CONFIRM_NEEDED = 2      # consecutive weapon inference cycles needed before buzzer alert
@@ -96,7 +95,7 @@ def _connect_camera():
         if cap is not None:
             return cap, label
 
-    for url, label in [(RTSP_SUB, "RTSP Sub-Stream"), (RTSP_MAIN, "RTSP Main Stream")]:
+    for url, label in discover_rtsp_urls():
         cap, ok_label = _open_source(url, label)
         if cap is not None:
             return cap, ok_label

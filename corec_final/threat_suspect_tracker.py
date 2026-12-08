@@ -32,8 +32,31 @@ CONFIDENCE_THRESHOLD = 0.35
 WEAPON_CONFIDENCE = 0.28
 PROXIMITY_MARGIN = 55
 
-COFE_RTSP_URL = "rtsp://192.168.50.86:554/user=admin_password=tlJwpbo6_channel=0_stream=1&onvif=0.sdp?real_stream"
+COFE_CAMERA_IP = "192.168.50.87"
+COFE_RTSP_TEMPLATE = "rtsp://{ip}:554/user=admin_password=tlJwpbo6_channel=0_stream={stream}&onvif=0.sdp?real_stream"
+COFE_RTSP_URL = COFE_RTSP_TEMPLATE.format(ip=COFE_CAMERA_IP, stream=1)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def discover_rtsp_urls():
+    """Build prioritized (url, label) candidates from fixed IP + Pi dnsmasq leases."""
+    ips = [COFE_CAMERA_IP, "192.168.50.86"]
+    leases_file = "/var/lib/misc/dnsmasq.leases"
+    if os.path.exists(leases_file):
+        try:
+            with open(leases_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 3 and parts[2] not in ips:
+                        ips.insert(0, parts[2])
+        except Exception:
+            pass
+
+    urls = []
+    for ip in ips:
+        urls.append((COFE_RTSP_TEMPLATE.format(ip=ip, stream=1), f"RTSP Sub-Stream ({ip})"))
+        urls.append((COFE_RTSP_TEMPLATE.format(ip=ip, stream=0), f"RTSP Main Stream ({ip})"))
+    return urls
 
 
 def is_arm_device():
