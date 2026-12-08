@@ -9,27 +9,28 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 DEFAULT_WEAPON_CLASSES = {
     43: "Knife",
-    76: "Scissors",
 }
 
 COCO_NAMES = {
     0: "person",
     43: "knife",
-    76: "scissors",
 }
 
 THREAT_NAMES = {
-    0: "Gun",
-    1: "explosion",
-    2: "grenade",
-    3: "knife",
+    0: "Pistol",
+    1: "Smartphone",
+    2: "Knife",
+    3: "Purse",
+    4: "Bill",
+    5: "Card",
 }
 
-CUSTOM_WEAPON_NAMES = ["gun", "pistol", "rifle", "knife", "scissors", "weapon", "blade"]
-SPECIALIZED_WEAPON_CLASSES = {"knife", "gun", "grenade"}
+CUSTOM_WEAPON_NAMES = ["gun", "pistol", "rifle", "knife", "weapon", "blade"]
+SPECIALIZED_WEAPON_CLASSES = {"pistol", "gun", "knife"}
 
 CONFIDENCE_THRESHOLD = 0.35
-WEAPON_CONFIDENCE = 0.28
+WEAPON_CONFIDENCE = 0.50
+COCO_WEAPON_MIN_CONF = 0.55
 PROXIMITY_MARGIN = 55
 
 COFE_CAMERA_IP = "192.168.50.87"
@@ -336,7 +337,7 @@ class ThreatDetector:
                     "is_suspect": False,
                     "linked_weapons": [],
                 })
-            elif cid in DEFAULT_WEAPON_CLASSES:
+            elif cid in DEFAULT_WEAPON_CLASSES and conf >= max(self.weapon_conf, COCO_WEAPON_MIN_CONF):
                 weapons.append({
                     "box": box,
                     "conf": conf,
@@ -363,19 +364,20 @@ class ThreatDetector:
         return persons, weapons
 
     def _detect_ultralytics(self, frame):
+        base_conf = min(self.person_conf, self.weapon_conf)
         if self.use_tracker:
             try:
                 results = self.model.track(
-                    frame, persist=True, verbose=False, conf=self.weapon_conf, imgsz=self.imgsz, device="cpu"
+                    frame, persist=True, verbose=False, conf=base_conf, imgsz=self.imgsz, device="cpu"
                 )
             except Exception:
                 self.use_tracker = False
                 results = self.model(
-                    frame, verbose=False, conf=self.weapon_conf, imgsz=self.imgsz, device="cpu"
+                    frame, verbose=False, conf=base_conf, imgsz=self.imgsz, device="cpu"
                 )
         else:
             results = self.model(
-                frame, verbose=False, conf=self.weapon_conf, imgsz=self.imgsz, device="cpu"
+                frame, verbose=False, conf=base_conf, imgsz=self.imgsz, device="cpu"
             )
 
         persons = []
@@ -398,7 +400,7 @@ class ThreatDetector:
                                 "is_suspect": False,
                                 "linked_weapons": [],
                             })
-                    elif cid in DEFAULT_WEAPON_CLASSES or any(w in class_name for w in CUSTOM_WEAPON_NAMES):
+                    elif (cid in DEFAULT_WEAPON_CLASSES or any(w in class_name for w in CUSTOM_WEAPON_NAMES)) and conf >= max(self.weapon_conf, COCO_WEAPON_MIN_CONF):
                         w_label = DEFAULT_WEAPON_CLASSES.get(cid, class_name.capitalize())
                         weapons.append({
                             "box": box,
