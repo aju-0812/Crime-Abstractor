@@ -12,6 +12,19 @@ DEFAULT_WEAPON_CLASSES = {
     76: "Scissors",
 }
 
+COCO_NAMES = {
+    0: "person",
+    43: "knife",
+    76: "scissors",
+}
+
+THREAT_NAMES = {
+    0: "Gun",
+    1: "explosion",
+    2: "grenade",
+    3: "knife",
+}
+
 CUSTOM_WEAPON_NAMES = ["gun", "pistol", "rifle", "knife", "scissors", "weapon", "blade"]
 SPECIALIZED_WEAPON_CLASSES = {"knife", "gun", "grenade"}
 
@@ -37,6 +50,146 @@ def resolve_model_path(stem):
     if os.path.exists(local_pt):
         return local_pt
     return f"{stem}.pt"
+
+
+def _letterbox(img, new_shape=320, color=(114, 114, 114)):
+    """Resize and pad image while preserving aspect ratio (matches Ultralytics preprocessing)."""
+    h, w = img.shape[:2]
+    scale = min(new_shape / h, new_shape / w)
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    dw, dh = (new_shape - nw) / 2.0, (new_shape - nh) / 2.0
+
+    if (w, h) != (nw, nh):
+        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+
+    top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+    left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+    padded = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
+    return padded, scale, left, top
+
+
+class _ONNXYOLO:
+    """Lightweight YOLOv8 ONNX inference using onnxruntime (preferred) or OpenCV DNN (0 extra deps)."""
+
+    def __init__(self, onnx_path, names, imgsz=320, iou_thresh=0.45):
+        self.names = names
+        self.imgsz = imgsz
+        self.iou_thresh = iou_thresh
+        self.ort_session = None
+        self.ort_input = None
+        self.dnn_net = None
+
+        try:
+            import onnxruntime as ort
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = 4
+            self.ort_session = ort.InferenceSession(onnx_path, sess_opts, providers=["CPUExecutionProvider"])
+            self.ort_input = self.ort_session.get_inputs()[0].name
+            self.engine_name = "onnxruntime"
+        except Exception:
+            self.dnn_net = cv2.dnn.readNetFromONNX(onnx_path)
+            self.engine_name = "opencv-dnn"
+
+    def predict(self, frame, conf_thresh=0.25):
+        """Return list of (xyxy_box, conf, cls_id) in original frame coordinates."""
+        h0, w0 = frame.shape[:2]
+        padded, scale, pad_x, pad_y = _letterbox(frame, self.imgsz)
+        blob = cv2.dnn.blobFromImage(padded, 1.0 / 255.0, (self.imgsz, self.imgsz), swapRB=True, crop=False)
+
+        if self.ort_session is not None:
+            out = self.ort_session.run(None, {self.ort_input: blob})[0]
+        else:
+            self.dnn_net.setInput(blob)
+            out = self.dnn_net.forward()
+
+        # YOLOv8 ONNX output shape: (1, 4 + num_classes, num_anchors) -> transpose to (N, 4 + num_classes)
+        preds = np.squeeze(out, axis=0)
+        if preds.shape[0] < preds.shape[1]:
+            preds = preds.T
+
+        scores_mat = preds[:, 4:]
+        cls_ids = np.argmax(scores_mat, axis=1)
+        confs = scores_mat[np.arange(len(preds)), cls_ids]
+
+        keep = confs >= conf_thresh
+        if not np.any(keep):
+            return []
+
+        preds = preds[keep]
+        confs = confs[keep]
+        cls_ids = cls_ids[keep]
+
+        cx, cy, bw, bh = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3]
+        x1 = np.clip((cx - bw / 2.0 - pad_x) / scale, 0, w0)
+        y1 = np.clip((cy - bh / 2.0 - pad_y) / scale, 0, h0)
+        x2 = np.clip((cx + bw / 2.0 - pad_x) / scale, 0, w0)
+        y2 = np.clip((cy + bh / 2.0 - pad_y) / scale, 0, h0)
+
+        boxes_xywh = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
+        indices = cv2.dnn.NMSBoxes(boxes_xywh, confs.tolist(), conf_thresh, self.iou_thresh)
+        if len(indices) == 0:
+            return []
+
+        results = []
+        for idx in np.array(indices).flatten():
+            box = np.array([x1[idx], y1[idx], x2[idx], y2[idx]], dtype=np.float32)
+            results.append((box, float(confs[idx]), int(cls_ids[idx])))
+        return results
+
+
+class _SimpleIoUTracker:
+    """Minimal dependency-free IoU tracker for assigning stable person IDs in ONNX mode."""
+
+    def __init__(self, max_age=15, iou_thresh=0.30):
+        self.next_id = 1
+        self.tracks = {}  # id -> {"box": xyxy, "age": int}
+        self.max_age = max_age
+        self.iou_thresh = iou_thresh
+
+    @staticmethod
+    def _iou(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0:
+            return 0.0
+        area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+        area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+        return inter / (area_a + area_b - inter)
+
+    def assign(self, boxes):
+        used_tracks = set()
+        assigned_ids = [None] * len(boxes)
+
+        for i, box in enumerate(boxes):
+            best_tid, best_iou = None, self.iou_thresh
+            for tid, tdata in self.tracks.items():
+                if tid in used_tracks:
+                    continue
+                iou = self._iou(box, tdata["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_tid = tid
+            if best_tid is not None:
+                used_tracks.add(best_tid)
+                self.tracks[best_tid] = {"box": box, "age": 0}
+                assigned_ids[i] = best_tid
+
+        for i, box in enumerate(boxes):
+            if assigned_ids[i] is None:
+                tid = self.next_id
+                self.next_id += 1
+                self.tracks[tid] = {"box": box, "age": 0}
+                used_tracks.add(tid)
+                assigned_ids[i] = tid
+
+        stale = [tid for tid in self.tracks if tid not in used_tracks]
+        for tid in stale:
+            self.tracks[tid]["age"] += 1
+            if self.tracks[tid]["age"] > self.max_age:
+                del self.tracks[tid]
+
+        return assigned_ids
 
 
 def box_intersection_or_proximity(p_box, w_box, margin=PROXIMITY_MARGIN):
@@ -92,11 +245,9 @@ def draw_styled_box(img, box, color, label, track_id=None, is_suspect=False):
 
 
 class ThreatDetector:
-    """Shared YOLOv8 + specialized threat weights detector with suspect spatial association."""
+    """Shared YOLOv8 + specialized threat weights detector (ONNX/OpenCV-DNN on Pi, Ultralytics on PC)."""
 
     def __init__(self, person_conf=CONFIDENCE_THRESHOLD, weapon_conf=WEAPON_CONFIDENCE, imgsz=None, use_tracker=True):
-        from ultralytics import YOLO
-
         self.person_conf = person_conf
         self.weapon_conf = weapon_conf
         self.use_tracker = use_tracker
@@ -109,23 +260,86 @@ class ThreatDetector:
         else:
             self.imgsz = 320 if is_arm_device() else 640
 
-        person_path = resolve_model_path("yolov8n")
-        weapon_path = resolve_model_path("threat_weights")
+        person_onnx = os.path.join(BASE_DIR, "yolov8n.onnx")
+        weapon_onnx = os.path.join(BASE_DIR, "threat_weights.onnx")
+        has_onnx = os.path.exists(person_onnx) and os.path.exists(weapon_onnx)
 
-        print(f"[AI] Loading person tracker: {person_path} (imgsz={self.imgsz})")
-        self.model = YOLO(person_path, task="detect")
+        backend_pref = os.environ.get("COREC_BACKEND", "").strip().lower()
+        prefer_onnx = (backend_pref == "onnx") or (is_arm_device() and has_onnx)
 
-        self.weapon_model = None
-        if os.path.exists(weapon_path):
-            print(f"[AI] Loading weapon model:  {weapon_path} (imgsz={self.imgsz})")
-            self.weapon_model = YOLO(weapon_path, task="detect")
-        else:
-            print(f"[AI] Weapon model not found at {weapon_path}; using COCO classes only.")
+        if not prefer_onnx and backend_pref != "onnx":
+            try:
+                from ultralytics import YOLO
+                self.backend = "ultralytics"
+                person_path = resolve_model_path("yolov8n")
+                weapon_path = resolve_model_path("threat_weights")
+                print(f"[AI] Loading person tracker (ultralytics): {person_path} (imgsz={self.imgsz})")
+                self.model = YOLO(person_path, task="detect")
+                self.weapon_model = None
+                if os.path.exists(weapon_path):
+                    print(f"[AI] Loading weapon model (ultralytics):   {weapon_path} (imgsz={self.imgsz})")
+                    self.weapon_model = YOLO(weapon_path, task="detect")
+                print("[OK] Models Loaded Successfully!")
+                return
+            except ImportError:
+                prefer_onnx = True
 
+        if not has_onnx:
+            raise FileNotFoundError(
+                f"Neither ultralytics nor ONNX models ({person_onnx}, {weapon_onnx}) were found."
+            )
+
+        self.backend = "onnx"
+        self.imgsz = 320
+        self.iou_tracker = _SimpleIoUTracker()
+        self.onnx_person = _ONNXYOLO(person_onnx, COCO_NAMES, imgsz=320)
+        self.onnx_weapon = _ONNXYOLO(weapon_onnx, THREAT_NAMES, imgsz=320)
+        print(f"[AI] Loaded ONNX models via {self.onnx_person.engine_name} (imgsz=320) — zero-PyTorch mode")
         print("[OK] Models Loaded Successfully!")
 
-    def detect(self, frame):
-        """Run person + weapon inference on a BGR frame and associate weapons with suspects."""
+    def _detect_onnx(self, frame):
+        persons = []
+        weapons = []
+
+        p_dets = self.onnx_person.predict(frame, conf_thresh=min(self.person_conf, self.weapon_conf))
+        person_boxes = []
+        for box, conf, cid in p_dets:
+            if cid == 0 and conf >= self.person_conf:
+                person_boxes.append(box)
+                persons.append({
+                    "box": box,
+                    "conf": conf,
+                    "id": None,
+                    "is_suspect": False,
+                    "linked_weapons": [],
+                })
+            elif cid in DEFAULT_WEAPON_CLASSES:
+                weapons.append({
+                    "box": box,
+                    "conf": conf,
+                    "label": DEFAULT_WEAPON_CLASSES[cid],
+                    "id": None,
+                })
+
+        if self.use_tracker and person_boxes:
+            track_ids = self.iou_tracker.assign(person_boxes)
+            for p, tid in zip(persons, track_ids):
+                p["id"] = tid
+
+        w_dets = self.onnx_weapon.predict(frame, conf_thresh=self.weapon_conf)
+        for box, conf, cid in w_dets:
+            w_cname = THREAT_NAMES.get(cid, str(cid)).capitalize()
+            if w_cname.lower() in SPECIALIZED_WEAPON_CLASSES:
+                weapons.append({
+                    "box": box,
+                    "conf": conf,
+                    "label": w_cname,
+                    "id": None,
+                })
+
+        return persons, weapons
+
+    def _detect_ultralytics(self, frame):
         if self.use_tracker:
             try:
                 results = self.model.track(
@@ -185,6 +399,15 @@ class ThreatDetector:
                             "label": w_cname,
                             "id": None,
                         })
+
+        return persons, weapons
+
+    def detect(self, frame):
+        """Run person + weapon inference on a BGR frame and associate weapons with suspects."""
+        if self.backend == "onnx":
+            persons, weapons = self._detect_onnx(frame)
+        else:
+            persons, weapons = self._detect_ultralytics(frame)
 
         suspects_count = 0
         for w in weapons:
