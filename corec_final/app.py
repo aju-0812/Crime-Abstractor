@@ -61,17 +61,12 @@ def index():
 
 # ── MJPEG live video feed ─────────────────────────────────────────────────────
 def _gen_frames():
+    last_seq = -1
     while True:
-        with frame_lock:
-            if camera.global_frame is None:
-                f = create_placeholder_frame()
-            else:
-                f = camera.global_frame.copy()
-        ok, buf = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 78])
-        if ok:
+        last_seq, jpg = camera.wait_next_jpeg(last_seq, timeout=1.0)
+        if jpg:
             yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                   + buf.tobytes() + b"\r\n")
-        time.sleep(0.033)   # ~30 FPS
+                   + jpg + b"\r\n")
 
 @app.route("/video_feed")
 def video_feed():

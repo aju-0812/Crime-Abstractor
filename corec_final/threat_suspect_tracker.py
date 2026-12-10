@@ -5,7 +5,10 @@ import time
 import cv2
 import numpy as np
 
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+)
 
 DEFAULT_WEAPON_CLASSES = {
     43: "Knife",
