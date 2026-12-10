@@ -64,3 +64,4 @@ yarn-error.log
 .DS_Store
 Thumbs.db
 .aider*
+**/RPi_Pictures/

@@ -130,10 +130,14 @@ def main():
 
             if frame_idx == 1 or frame_idx % INFER_EVERY_N == 0:
                 cached_persons, cached_weapons, cached_suspects = detector.detect(frame)
-                if cached_weapons:
+                has_fighting = any(p.get("is_fighting") for p in cached_persons)
+                if cached_weapons or has_fighting:
                     confirm_count += 1
-                    top_w = max(cached_weapons, key=lambda w: w["conf"])
-                    print(f"[{ts}] [AI] {top_w['label']} {top_w['conf']:.0%} | Suspects={cached_suspects}")
+                    if cached_weapons:
+                        top_w = max(cached_weapons, key=lambda w: w["conf"])
+                        print(f"[{ts}] [AI] {top_w['label']} {top_w['conf']:.0%} | Suspects={cached_suspects}")
+                    if has_fighting:
+                        print(f"[{ts}] [AI] FIGHTING POSTURE DETECTED")
                 else:
                     confirm_count = 0
 
@@ -142,7 +146,7 @@ def main():
                 threading.Thread(target=buzz_weapon, daemon=True).start()
 
             if show_gui:
-                detector.annotate(
+                view = detector.annotate(
                     frame,
                     cached_persons,
                     cached_weapons,
@@ -151,7 +155,7 @@ def main():
                     timestamp=f"COREC | {ts}",
                     armed_confirmed=confirmed,
                 )
-                cv2.imshow("Corec — Pi Threat Detection", frame)
+                cv2.imshow("Corec — Pi Threat Detection", view)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     print("[INFO] Quit.")
                     break

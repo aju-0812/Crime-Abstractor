@@ -1,11 +1,11 @@
 """
 Corec — Crime Detection System
-camera.py: Low-Latency RTSP / Webcam Surveillance Engine + YOLOv8 Threat Tracker
+camera.py: Low-Latency RTSP / Webcam Surveillance Engine + Pose, Fighting & Weapon AI
 
 Low-latency 3-thread architecture:
-  1. Grabber thread : Drains RTSP / USB camera buffer continuously (always latest frame)
-  2. AI worker thread: Runs YOLOv8/ONNX asynchronously without blocking video FPS
-  3. Stream thread   : Overlays latest detections + encodes MJPEG once at ~20 FPS
+  1. Grabber thread : Drains RTSP / USB camera buffer continuously (keeps raw HD + stream frame)
+  2. AI worker thread: Runs YOLOv8-pose + Weapon + HD ROI zoom + Fighting posture asynchronously
+  3. Stream thread   : Overlays skeleton/boxes + unobstructed top banner at ~20 FPS
 """
 
 import datetime
@@ -20,16 +20,16 @@ os.environ.setdefault(
     "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
 )
 
-from threat_suspect_tracker import ThreatDetector, discover_rtsp_urls, is_arm_device
+from threat_suspect_tracker import ThreatDetector, discover_rtsp_urls
 
 # ── RTSP stream URLs (default fixed IP .87; also auto-discovered from dnsmasq.leases) ─
 RTSP_SUB, RTSP_MAIN = discover_rtsp_urls()[0][0], discover_rtsp_urls()[1][0]
 
 # ── Detection & streaming settings ────────────────────────────────────────────
-CONFIRM_NEEDED = 2      # consecutive weapon inference cycles needed before buzzer alert
+CONFIRM_NEEDED = 2      # consecutive threat inference cycles needed before buzzer alert
 WEAPON_COOLDOWN = 10    # seconds between buzzer alerts
 STREAM_FPS = float(os.environ.get("COREC_STREAM_FPS", "20"))
-JPEG_QUALITY = int(os.environ.get("COREC_JPEG_QUALITY", "68"))
+JPEG_QUALITY = int(os.environ.get("COREC_JPEG_QUALITY", "70"))
 
 # ── Shared global state (read by app.py) ──────────────────────────────────────
 global_frame = None
@@ -46,7 +46,7 @@ latest_threat_status = {
     "timestamp": "",
 }
 
-# ── Weapon alert callback (set by app.py) ─────────────────────────────────────
+# ── Weapon / threat alert callback (set by app.py) ────────────────────────────
 weapon_alert_callback = None
 
 # ── Internal decoupled pipeline state ─────────────────────────────────────────
@@ -56,6 +56,7 @@ _detector_error = None
 _raw_lock = threading.Lock()
 _raw_cond = threading.Condition(_raw_lock)
 _latest_raw_frame = None
+_latest_hd_frame = None
 _raw_seq = 0
 _source_name = "Starting..."
 
@@ -133,7 +134,7 @@ def _open_source(src, label):
         ret, frame = cap.read()
         if ret and frame is not None:
             is_file = isinstance(src, str) and os.path.exists(src)
-            print(f"[CAM] Connected — {label}")
+            print(f"[CAM] Connected — {label} ({frame.shape[1]}x{frame.shape[0]})")
             return cap, label, is_file
         cap.release()
     return None, None, False
@@ -160,9 +161,19 @@ def _connect_camera():
     return None, "No Source", False
 
 
+def _resize_keep_aspect(img, target_w=640):
+    h0, w0 = img.shape[:2]
+    if w0 <= 0 or h0 <= 0:
+        return img
+    if w0 == target_w:
+        return img
+    target_h = max(2, int(round(h0 * (target_w / float(w0)))) // 2 * 2)
+    return cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+
 def _grabber_loop():
     """Dedicated reader thread: drains camera buffer immediately so latency stays near zero."""
-    global _latest_raw_frame, _raw_seq, _source_name
+    global _latest_raw_frame, _latest_hd_frame, _raw_seq, _source_name
 
     cap, source, is_file = _connect_camera()
     _source_name = source
@@ -195,9 +206,10 @@ def _grabber_loop():
             continue
 
         failures = 0
-        resized = cv2.resize(raw, (640, 360), interpolation=cv2.INTER_LINEAR)
+        stream_frame = _resize_keep_aspect(raw, target_w=640)
         with _raw_cond:
-            _latest_raw_frame = resized
+            _latest_raw_frame = stream_frame
+            _latest_hd_frame = raw
             _raw_seq += 1
             _raw_cond.notify_all()
 
@@ -206,7 +218,7 @@ def _grabber_loop():
 
 
 def _ai_loop():
-    """Asynchronous AI worker: processes the newest available frame without blocking video FPS."""
+    """Asynchronous AI worker: processes newest frame + HD ROIs without blocking video FPS."""
     global _confirm_count, _last_alert_t
 
     last_seq = 0
@@ -215,17 +227,23 @@ def _ai_loop():
             while _raw_seq == last_seq or _latest_raw_frame is None:
                 _raw_cond.wait(timeout=0.5)
             frame = _latest_raw_frame.copy()
+            hd_frame = _latest_hd_frame.copy() if _latest_hd_frame is not None else None
             last_seq = _raw_seq
 
         if _detector is None:
             continue
 
-        persons, weapons, suspects = _detector.detect(frame)
+        persons, weapons, suspects = _detector.detect(frame, hd_frame=hd_frame)
+        fighters = [p for p in persons if p.get("is_fighting")]
 
-        if weapons:
+        if weapons or fighters:
             _confirm_count += 1
-            top_w = max(weapons, key=lambda w: w["conf"])
-            print(f"[AI] WEAPON={top_w['label']} ({top_w['conf']:.0%}) | Suspects={suspects}")
+            if weapons:
+                top_w = max(weapons, key=lambda w: w["conf"])
+                print(f"[AI] WEAPON={top_w['label']} ({top_w['conf']:.0%}) | Suspects={suspects}")
+            if fighters:
+                reasons = ", ".join(sorted({p.get("fight_reason") or "Fight" for p in fighters}))
+                print(f"[AI] FIGHTING POSTURE ({reasons}) | Count={len(fighters)}")
         else:
             _confirm_count = 0
 
@@ -244,11 +262,21 @@ def _ai_loop():
             if weapon_alert_callback and (now_t - _last_alert_t) > WEAPON_COOLDOWN:
                 _last_alert_t = now_t
                 threading.Thread(target=weapon_alert_callback, daemon=True).start()
+        elif is_confirmed and fighters:
+            reason = fighters[0].get("fight_reason") or "Combat"
+            level = "ALERT"
+            w_label = f"Fighting ({reason})"
+            w_conf = max(p["conf"] for p in fighters)
+            msg = f"Fighting posture detected ({reason}) — {len(fighters)} person(s)"
+
+            if weapon_alert_callback and (now_t - _last_alert_t) > WEAPON_COOLDOWN:
+                _last_alert_t = now_t
+                threading.Thread(target=weapon_alert_callback, daemon=True).start()
         elif persons:
             level = "WARNING"
             w_label = "Person"
             w_conf = max(p["conf"] for p in persons)
-            msg = f"Person Detected ({len(persons)})"
+            msg = f"Person Detected ({len(persons)}) — Posture Normal"
         else:
             level = "CLEAR"
             w_label = "Clear"
@@ -269,7 +297,7 @@ def _ai_loop():
 
 
 def _render_loop():
-    """Publishes annotated live stream frames smoothly at STREAM_FPS."""
+    """Publishes annotated full-frame live stream smoothly at STREAM_FPS."""
     min_interval = 1.0 / max(STREAM_FPS, 1.0)
     last_seq = 0
     fps_avg = 0.0
@@ -305,7 +333,7 @@ def _render_loop():
             }
 
         if _detector is not None:
-            _detector.annotate(
+            frame = _detector.annotate(
                 frame,
                 persons,
                 weapons,
@@ -323,7 +351,7 @@ def _render_loop():
 
 
 def start_surveillance():
-    _publish_frame(create_placeholder_frame("Starting YOLOv8 engine..."))
+    _publish_frame(create_placeholder_frame("Starting YOLOv8 Pose + Threat Engine..."))
     _load_models()
     if _detector is None:
         _publish_frame(create_placeholder_frame(f"Model Error: {_detector_error or 'Load failed'}"))

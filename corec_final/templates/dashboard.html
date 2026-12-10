@@ -93,22 +93,25 @@ main{
 #cam-card{grid-column:1;grid-row:1/3}
 .vidwrap{
   position:relative;width:100%;background:#000;
-  border-radius:10px;overflow:hidden;aspect-ratio:16/9;
+  border-radius:10px;overflow:hidden;
   border:1px solid rgba(255,255,255,.08);
+  display:flex;align-items:center;justify-content:center;
 }
-.vidwrap img{width:100%;height:100%;object-fit:cover;display:block}
+.vidwrap img{width:100%;height:auto;max-height:70vh;object-fit:contain;display:block}
 .live-badge{
-  position:absolute;top:10px;left:10px;
-  background:rgba(0,0,0,.65);backdrop-filter:blur(6px);
+  position:absolute;bottom:10px;left:10px;
+  background:rgba(0,0,0,.55);backdrop-filter:blur(6px);
   padding:3px 9px;border-radius:6px;
   font-size:.7rem;font-weight:600;color:var(--red);
   display:flex;align-items:center;gap:5px;
+  pointer-events:none;
 }
 .live-dot{width:6px;height:6px;border-radius:50%;background:var(--red);animation:blink 1.2s infinite}
 .ai-badge{
   position:absolute;bottom:10px;right:10px;
-  background:rgba(0,0,0,.7);padding:4px 10px;border-radius:7px;
+  background:rgba(0,0,0,.65);padding:4px 10px;border-radius:7px;
   font-size:.7rem;font-family:var(--mono);
+  pointer-events:none;
 }
 
 /* ── Stat bar ── */
@@ -183,7 +186,7 @@ footer{
   <section class="card" id="cam-card">
     <div class="card-hd">
       <h2>🎥 Live Corridor Stream</h2>
-      <span class="tag">COFE CF-W-PTC01-A &nbsp;|&nbsp; 192.168.50.86:554</span>
+      <span class="tag">COFE CF-W-PTC01-A &nbsp;|&nbsp; 192.168.50.87:554</span>
     </div>
 
     <div class="vidwrap">
@@ -254,7 +257,8 @@ async function fetchThreat(){
 
     if(t.level==='ALERT'){
       banner.className='alert';
-      msg.innerText=`🚨 WEAPON DETECTED — ${t.message}`;
+      const prefix = (t.label && t.label.toLowerCase().includes('fight')) ? '🥊 THREAT ALERT' : '🚨 WEAPON DETECTED';
+      msg.innerText=`${prefix} — ${t.message}`;
       thrStat.style.color='var(--red)';
     } else if(t.level==='WARNING'){
       banner.className='warn';
